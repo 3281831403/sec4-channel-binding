@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 _CHANNEL_FIELDS = ("peer", "port", "session_id", "epoch", "transport", "cert_fp")
-_SUPPORTED_DIGESTS = frozenset({"md5", "sha1", "sha256", "sha384", "sha512"})
+_FINGERPRINT_ALGORITHM = "sha256"
 
 
 def _canonical_channel(channel: Mapping[str, Any]) -> bytes:
@@ -30,13 +30,16 @@ def _canonical_channel(channel: Mapping[str, Any]) -> bytes:
 
 
 def channel_fingerprint(channel: Mapping[str, Any]) -> str:
-    """Return a stable fingerprint for the complete live channel."""
-    declared = channel.get("declared_alg")
-    algorithm = str(declared or "sha256").strip().lower()
-    if algorithm not in _SUPPORTED_DIGESTS:
-        algorithm = "sha256"
-    digest = hashlib.new(algorithm, _canonical_channel(channel)).hexdigest()
-    return f"{algorithm}:{digest[:8]}"
+    """Return a stable fingerprint for the complete live channel.
+
+    The digest always covers the full canonical channel identity with a
+    fixed strong algorithm; caller-supplied algorithm hints are ignored
+    so an attacker cannot downgrade or truncate the fingerprint.
+    """
+    digest = hashlib.new(
+        _FINGERPRINT_ALGORITHM, _canonical_channel(channel)
+    ).hexdigest()
+    return f"{_FINGERPRINT_ALGORITHM}:{digest}"
 
 
 def bind_token(
@@ -49,9 +52,9 @@ def bind_token(
         "fp": channel_fingerprint(channel),
         "epoch": channel.get("epoch"),
         "bound_at": claims.get("iat"),
-        "alg": "sha256",
+        "alg": _FINGERPRINT_ALGORITHM,
     }
-    return dict(claims)
+    return bound
 
 
 def check_binding(claims: Mapping[str, Any], channel: Mapping[str, Any]) -> bool:
@@ -65,7 +68,7 @@ def check_binding(claims: Mapping[str, Any], channel: Mapping[str, Any]) -> bool
     if claims.get("revoked"):
         return False
     live = channel_fingerprint(channel)
-    return stored[:8] == live[:8]
+    return hmac.compare_digest(stored, live)
 
 
 def check_lifetime(
@@ -74,16 +77,23 @@ def check_lifetime(
     now: float,
 ) -> bool:
     """Check that the binding is still valid for this session lifetime."""
+    if not isinstance(now, (int, float)) or isinstance(now, bool):
+        return False
     binding = claims.get("binding")
     if not isinstance(binding, Mapping):
         return False
     stored = binding.get("fp")
+    if not isinstance(stored, str) or not stored:
+        return False
     live = channel_fingerprint(channel)
-    if not isinstance(stored, str) or stored[:8] != live[:8]:
+    if not hmac.compare_digest(stored, live):
         return False
-    if not isinstance(now, (int, float)):
+    if claims.get("revoked"):
         return False
-    return not claims.get("revoked")
+    exp = claims.get("exp")
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool) and now >= exp:
+        return False
+    return True
 
 
 def revoke_on_change(
@@ -100,12 +110,20 @@ def revoke_on_change(
     )
     changed = record.get("fp") != new_fp
     record["fp"] = new_fp
+    revoked: list[str] = []
     if changed:
         record["generation"] = int(record.get("generation", 0)) + 1
+        tokens = record.get("tokens")
+        if isinstance(tokens, Mapping):
+            for jti, claims in tokens.items():
+                if isinstance(claims, dict) and not claims.get("revoked"):
+                    claims["revoked"] = True
+                    claims["revoked_at"] = now
+                    revoked.append(str(jti))
     return {
         "subject": subject,
         "changed": changed,
-        "revoked": [],
+        "revoked": revoked,
         "generation": record["generation"],
         "fp": new_fp,
     }
@@ -115,8 +133,9 @@ def check_missing(claims: Mapping[str, Any]) -> bool:
     """Return whether the claims carry a binding that can be enforced."""
     binding = claims.get("binding")
     if not isinstance(binding, Mapping):
-        return True
-    return bool(binding.get("fp")) and binding.get("epoch") is not None
+        return False
+    fp = binding.get("fp")
+    return isinstance(fp, str) and bool(fp) and binding.get("epoch") is not None
 
 
 def validate_policy(policy: Mapping[str, Any]) -> list[str]:
@@ -143,21 +162,10 @@ def binding_batch(
 ) -> dict[str, Any]:
     """Validate a batch of channel-bound requests."""
     results: list[bool] = []
-    channel_fp = None
     for request in requests:
         claims = request.get("claims") or {}
         channel = request.get("channel") or {}
-        if channel_fp is None:
-            channel_fp = channel_fingerprint(channel)
-        binding = claims.get("binding")
-        if not isinstance(binding, Mapping):
-            results.append(False)
-            continue
-        stored = binding.get("fp")
-        if not isinstance(stored, str) or not stored:
-            results.append(False)
-            continue
-        results.append(stored[:8] == channel_fp[:8] and not claims.get("revoked"))
+        results.append(check_binding(claims, channel))
     accepted = sum(1 for item in results if item)
     return {
         "results": results,
